@@ -324,6 +324,8 @@ private fun ChannelManagerContent(
                 onExitLeft = onExitLeftToRail,
                 onToggleHidden = { row, hidden -> viewModel.setRowHidden(row, !hidden) },
                 onToggleFavourite = { viewModel.toggleFavourite(it) },
+                onViewport = viewModel::setManagerViewport,
+                onRowFocus = { viewModel.setManagerPinnedRow(it.key) },
             )
         }
         return
@@ -434,6 +436,8 @@ private fun ChannelManagerContent(
                         onExitLeft = onExitLeftToRail,
                         onToggleHidden = { row, hidden -> viewModel.setRowHidden(row, !hidden) },
                         onToggleFavourite = { viewModel.toggleFavourite(it) },
+                        onViewport = viewModel::setManagerViewport,
+                        onRowFocus = { viewModel.setManagerPinnedRow(it.key) },
                     )
                 }
             }
@@ -497,13 +501,23 @@ private fun BrowsePane(
     onExitLeft: () -> Boolean,
     onToggleHidden: (ChannelsViewModel.Row, Boolean) -> Unit,
     onToggleFavourite: (ChannelsViewModel.Row) -> Unit,
+    onViewport: (Int, Int) -> Unit,
+    onRowFocus: (ChannelsViewModel.Row) -> Unit,
 ) {
     val layoutDirection = LocalLayoutDirection.current
+    val listState = androidx.compose.foundation.lazy.rememberLazyListState()
+    LaunchedEffect(listState) {
+        androidx.compose.runtime.snapshotFlow {
+            val visible = listState.layoutInfo.visibleItemsInfo
+            (visible.firstOrNull()?.index ?: 0) to (visible.lastOrNull()?.index ?: 0)
+        }.collect { (first, last) -> onViewport(first, last) }
+    }
     when {
         !hasCategories -> Hint(stringResource(R.string.channels_manager_no_channels))
         !categorySelected -> Hint(stringResource(R.string.channels_manager_pick_category))
         rows.isEmpty() -> Hint(stringResource(R.string.channels_manager_empty_category))
         else -> LazyColumn(
+            state = listState,
             modifier = Modifier.fillMaxSize(),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
@@ -514,6 +528,7 @@ private fun BrowsePane(
                     hidden = hidden,
                     onToggleHidden = { onToggleHidden(row, hidden) },
                     onToggleFavourite = { onToggleFavourite(row) },
+                    onRowFocus = { onRowFocus(row) },
                     // LEFT from the row's leftmost control (the star) hops back to the category
                     // rail; from the switch it first steps left to the star, as usual. On a mirrored
                     // screen that is RIGHT.
@@ -742,6 +757,7 @@ private fun ManagerRow(
     onToggleHidden: () -> Unit,
     onToggleFavourite: () -> Unit,
     leftEdgeModifier: Modifier = Modifier,
+    onRowFocus: () -> Unit = {},
 ) {
     val alpha = if (hidden) 0.5f else 1f
     val lock = LocalChannelLock.current
@@ -749,6 +765,7 @@ private fun ManagerRow(
     Row(
         Modifier
             .fillMaxWidth()
+            .onFocusChanged { if (it.hasFocus) onRowFocus() }
             .clip(RoundedCornerShape(10.dp))
             .background(MaterialTheme.colorScheme.surface)
             .padding(horizontal = 12.dp, vertical = 10.dp),
@@ -781,7 +798,7 @@ private fun ManagerRow(
         }
 
         // The star is the row's leftmost focusable, so it carries the LEFT-to-rail handler.
-        IconButton(onClick = onToggleFavourite, modifier = leftEdgeModifier) {
+        IconButton(onClick = { if (!row.loading) onToggleFavourite() }, modifier = leftEdgeModifier) {
             Icon(
                 imageVector = if (row.primary.favourite) Icons.Filled.Star else Icons.Outlined.StarOutline,
                 contentDescription = if (row.primary.favourite) stringResource(R.string.common_remove_favourite) else stringResource(R.string.common_favourite),
@@ -791,14 +808,14 @@ private fun ManagerRow(
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
             Text(stringResource(R.string.channels_show), style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
             // Checked = visible; off = hidden. Reads the natural way: switch it off to hide.
-            OnOffSwitch(checked = !hidden, onCheckedChange = { onToggleHidden() })
+            OnOffSwitch(checked = !hidden, onCheckedChange = { onToggleHidden() }, enabled = !row.loading)
         }
         if (lock != null) {
             Spacer(Modifier.width(12.dp))
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 Text(stringResource(R.string.channels_lock), style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
                 // Checked = plays only after the parental PIN.
-                OnOffSwitch(checked = locked, onCheckedChange = { lock.toggle(row) })
+                OnOffSwitch(checked = locked, onCheckedChange = { lock.toggle(row) }, enabled = !row.loading)
             }
         }
     }

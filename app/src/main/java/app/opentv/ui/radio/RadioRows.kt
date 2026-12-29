@@ -27,6 +27,13 @@ internal fun radioRows(list: RadioList, columns: Int): List<RadioRow> =
         section.stations.chunked(columns).mapIndexed { index, stations -> RadioRow(section, index, stations) }
     }
 
+internal fun radioAiringStations(rows: List<RadioRow>, first: Int, last: Int): List<RadioStation> {
+    if (rows.isEmpty()) return emptyList()
+    val start = (first - 2).coerceIn(0, rows.lastIndex)
+    val end = (last + 2).coerceIn(start, rows.lastIndex)
+    return (start..end).flatMap { rows[it].stations }.distinctBy { it.id }
+}
+
 /**
  * What is on each station, by its id. Of the guide ids a station might go by, the first with any
  * programmes counts, as in the guide.

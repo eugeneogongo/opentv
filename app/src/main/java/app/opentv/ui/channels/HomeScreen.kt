@@ -414,7 +414,8 @@ fun HomeScreen(
     ) {
         if (rows.isEmpty() || sportsOpen) return@LaunchedEffect
         if (pendingGuideReturnSelection) {
-            val currentIndex = GuidePreviewPolicy.returningRowIndex(
+            val channelRows = rows as? GuideChannelRows
+            val currentIndex = if (channelRows != null) channelRows.indexOfChannel(currentChannelId) else GuidePreviewPolicy.returningRowIndex(
                 currentChannelId = currentChannelId,
                 rowChannelIds = rows.map { row ->
                     buildSet {
@@ -430,7 +431,7 @@ fun HomeScreen(
                 return@LaunchedEffect
             }
             val target = currentIndex?.let(rows::get)
-                ?: rows.firstOrNull { it.key == highlightedRow?.key }
+                ?: rows.guideRow(highlightedRow?.key)
                 ?: rows.firstOrNull()
             highlightedRow = target
             pendingGuideReturnSelection = false
@@ -440,7 +441,7 @@ fun HomeScreen(
                 guideFocusRequestId++
             }
         } else {
-            highlightedRow = rows.firstOrNull { it.key == highlightedRow?.key } ?: rows.firstOrNull()
+            highlightedRow = rows.guideRow(highlightedRow?.key) ?: rows.firstOrNull()
         }
     }
 
@@ -497,15 +498,26 @@ fun HomeScreen(
         PlaybackQueue.items = if (sportsOpen) {
             playerQueue(sportsOnNow, channel, System.currentTimeMillis())
         } else {
-            rows.map { PlaybackQueue.Item(it.primary.id, it.shownName, it.primary.logoUrl, it.primary.channelNumber) }
+            val currentRows = rows
+            if (currentRows is GuideChannelRows) currentRows.playbackQueue()
+            else PlaybackQueue.lazyItems(currentRows, { it.primary.id }) {
+                PlaybackQueue.Item(it.primary.id, it.shownName, it.primary.logoUrl, it.primary.channelNumber)
+            }
         }
         // A station opens on the radio's screen, with a stream of its own.
         if (!channel.radio) liveSession.prepareHandoff(LivePlaybackSession.Surface.PLAYER)
         onPlayChannel(channel)
     }
     fun requestLive(channel: Channel, inApp: Boolean = false) {
-        onTop.pendingInApp = inApp
-        if (recordingGuard.cutShortBy(channel.sourceId).isNotEmpty()) onTop.pendingLiveChannel = channel else startLive(channel, inApp)
+        fun resolved(actual: Channel) {
+            onTop.pendingInApp = inApp
+            if (recordingGuard.cutShortBy(actual.sourceId).isNotEmpty()) onTop.pendingLiveChannel = actual else startLive(actual, inApp)
+        }
+        if (channel.streamUrl.isBlank() && channel.streamId.isBlank()) {
+            recordScope.launch { graph.catalogRepository.channel(channel.id)?.let(::resolved) }
+        } else {
+            resolved(channel)
+        }
     }
 
     /** The programme dialog for [event] as [showing] has it, which the Sports page opens where the guide would. */
@@ -590,7 +602,7 @@ fun HomeScreen(
     // While a recording runs on the channel's own line there is no preview: even muted it is a
     // second stream, which fights the recording and risks a provider ban.
     var previewGivesWay by remember { mutableStateOf(false) }
-    val highlightedChannel = highlightedRow?.primary
+    val highlightedChannel = highlightedRow?.takeUnless { it.loading }?.primary
     // The channel last on was a radio station. With no picture to come back to, the preview follows
     // the highlight until something has been watched again.
     var currentIsStation by remember(currentChannelId) { mutableStateOf(false) }
@@ -989,7 +1001,7 @@ fun HomeScreen(
                 // Record the highlighted channel's now-programme (bounded to its end), or stop it
                 // if it's already recording. Powers the preview pane's quick record dot.
                 fun recordSelected() {
-                    val row = highlightedRow ?: return
+                    val row = highlightedRow?.takeUnless { it.loading } ?: return
                     val active = activeRecordings.firstOrNull { it.channelId == row.primary.id }
                     if (active != null) {
                         graph.recordingEngine.stop(active.id)
@@ -1009,7 +1021,7 @@ fun HomeScreen(
                     }
                 }
                 if (!compact) GuidePreview(
-                    row = highlightedRow,
+                    row = highlightedRow?.takeUnless { it.loading },
                     nowMillis = nowMillis,
                     onWatch = {
                         recordScope.launch {
@@ -1519,7 +1531,7 @@ fun HomeScreen(
                 }
                 // In Favourites the menu can reorder the list. It stays open while moving, so the
                 // place is shown here: the list itself is behind the menu.
-                val favouritePosition = if (favouritesOnly) rows.indexOfFirst { it.key == menuRow.key } else -1
+                val favouritePosition = if (favouritesOnly) rows.guideIndexOf(menuRow.key) else -1
                 val canReorder = favouritePosition >= 0 && rows.size > 1
                 if (canReorder) {
                     Text(

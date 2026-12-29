@@ -10,16 +10,33 @@ import com.google.common.truth.Truth.assertThat
 import org.junit.Test
 
 /**
- * Which guide rows get programmes (0.15.2): a short list loads whole, a long one loads the rows on
- * screen plus a margin, and the amount loaded never grows with the provider.
+ * Every guide loads only the visible pages and a margin, including category-sized lists.
  */
 class GuideLoadWindowTest {
 
     @Test
-    fun `a category-sized list loads every row, wherever it is scrolled`() {
+    fun `a category-sized list loads only the visible pages and a margin`() {
         val load = GuideLoadWindow.load(firstVisible = 300, lastVisible = 310, size = 400)
-        assertThat(load.range).isEqualTo(0 until 400)
+        (300..310).forEach { assertThat(it in load).isTrue() }
+        assertThat(0 in load).isFalse()
+        assertThat(load.size).isAtMost(5 * GuideLoadWindow.PAGE_ROWS)
         assertThat(load.pinned).isEqualTo(-1)
+    }
+
+    @Test
+    fun `startup does not load the whole category`() {
+        val load = GuideLoadWindow.load(firstVisible = 0, lastVisible = 7, size = 400)
+        (0..7).forEach { assertThat(it in load).isTrue() }
+        assertThat(399 in load).isFalse()
+        assertThat(load.size).isAtMost(3 * GuideLoadWindow.PAGE_ROWS)
+    }
+
+    @Test
+    fun `an off-screen highlighted channel in a category still loads`() {
+        val load = GuideLoadWindow.load(firstVisible = 300, lastVisible = 310, size = 400, pinnedIndex = 5)
+        assertThat(load.pinned).isEqualTo(5)
+        assertThat(5 in load).isTrue()
+        assertThat(100 in load).isFalse()
     }
 
     @Test

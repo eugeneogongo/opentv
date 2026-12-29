@@ -14,6 +14,14 @@ import app.opentv.core.ServiceLocator
 import app.opentv.data.repo.VodFailure
 import app.opentv.data.repo.describeVodFailure
 import app.opentv.data.repo.CategoryLocks
+import app.opentv.data.repo.coalescedReads
+import app.opentv.ui.vod.MovieCategoryRows
+import app.opentv.ui.vod.MovieFavouriteRows
+import app.opentv.ui.vod.EpisodeRows
+import app.opentv.ui.channels.GuideChannelSlot
+import app.opentv.ui.vod.SeriesCategoryRows
+import app.opentv.ui.vod.movieCategorySlots
+import app.opentv.ui.paging.pagedRows
 import app.opentv.data.model.Addon
 import app.opentv.data.model.AddonKind
 import app.opentv.data.model.AddonTypes
@@ -47,6 +55,9 @@ import app.opentv.data.repo.distinctByQuality
 import app.opentv.data.repo.isVodCategoryHidden
 import app.opentv.R
 import app.opentv.ui.channels.GuideLoadWindow
+import app.opentv.ui.channels.GuideChannelRows
+import app.opentv.ui.channels.guideChannelSlots
+import app.opentv.ui.channels.guideIndexOf
 import app.opentv.ui.vod.CarryOn
 import app.opentv.ui.vod.VodChoices
 import app.opentv.ui.vod.carryOn
@@ -495,7 +506,10 @@ class ChannelsViewModel(app: Application) : AndroidViewModel(app) {
         pickJob = viewModelScope.launch {
             // "Open Live TV on Favourites": only when the app starts, and only with favourites to show.
             if (appStart && settings.startOnFavourites.value) {
-                if (graph.catalogRepository.listedFavourites().isNotEmpty()) {
+                val visible = graph.catalogRepository.observeVisible().first()
+                val favourites = graph.database.channels()
+                    .guideIndex(selectedSource.value, true, true, emptyList())
+                if (favourites.any { visible.lists(it.sourceId, it.categoryId) }) {
                     if (startupPending.value) {
                         selectedCategory.value = null
                         favouritesOnly.value = true
@@ -545,10 +559,16 @@ class ChannelsViewModel(app: Application) : AndroidViewModel(app) {
         /** Every programme for this channel inside the guide window, start-ordered. */
         val programmes: List<Programme>,
         val rawName: Boolean = false,
+        val loading: Boolean = false,
+        val guideKey: Any? = null,
+        /** Paged rows retain their navigation metadata so list equality also detects index changes. */
+        val channelIndex: Any? = null,
     ) {
-        val key: Any get() = if (primary.groupKey.isEmpty() || variants.size <= 1) primary.id else primary.groupKey
+        val key: Any get() = guideKey ?: if (primary.groupKey.isEmpty() || variants.size <= 1) primary.id else primary.groupKey
         val shownTitle: String get() = primary.shownName(rawName)
         val shownName: String get() = shownTitle
+        internal val variantIds: List<Long>
+            get() = (channelIndex as? GuideChannelSlot)?.variantIds ?: variants.map { it.id }
 
         fun withProgrammesOf(other: Row) = copy(now = other.now, next = other.next, programmes = other.programmes)
     }
@@ -664,10 +684,11 @@ class ChannelsViewModel(app: Application) : AndroidViewModel(app) {
      * thousands of rows on a big provider — before anything could show, and again whenever an EPG
      * sync touched the table. A category is a few hundred channels, so a tap is now a small query.
      *
-     * Memory is bounded the same way (0.15.2). The rows themselves are built once per channel list;
-     * programmes are read and attached only for the rows [GuideLoadWindow] picks — all of them for a
-     * category-sized list, the rows on screen plus a margin for "All channels" on a big provider —
-     * so a guide sync re-reads a few hundred channels' programmes, never the whole day's guide.
+     * A lightweight index keeps the full scroll range, but full channel rows are read and built only
+     * for the current pages. Distant pages are discarded, rather than accumulated while scrolling;
+     * programmes are read and attached only for the rows [GuideLoadWindow] picks — the rows on screen
+     * plus a margin, even within one category. Off-screen rows load their guide as the viewer scrolls,
+     * rather than being rebuilt on startup and every guide refresh.
      * Rows outside the loaded pages carry no programmes; they are off screen, and scrolling to them
      * loads them.
      */
@@ -689,6 +710,7 @@ class ChannelsViewModel(app: Application) : AndroidViewModel(app) {
             .flatMapLatest { key ->
                 _nothingHere.value = false
                 if (key.pending) return@flatMapLatest flowOf(emptyList())
+                if (key.query.isBlank()) return@flatMapLatest pagedChannels(key).flatMapLatest { withGuide(it) }
                 val channelFlow = when {
                     key.query.isNotBlank() -> graph.catalogRepository.searchChannels(key.query)
                     key.favs -> graph.catalogRepository.observeFavouriteChannels()
@@ -752,6 +774,84 @@ class ChannelsViewModel(app: Application) : AndroidViewModel(app) {
                 emptyList(),
             )
 
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private fun pagedChannels(
+        key: RowsKey,
+        includeHidden: Boolean = false,
+        viewport: StateFlow<Pair<Int, Int>> = guideViewport,
+        pinnedKey: StateFlow<Any?> = guidePinnedKey,
+    ): Flow<List<Row>> {
+        val dao = graph.database.channels()
+        val previous = java.util.concurrent.atomic.AtomicReference<Map<Any, Row>>(emptyMap())
+        val changes = graph.database.invalidationTracker.createFlow("channels", "sources")
+        val index = changes.coalescedReads(intervalMillis = 1_000) {
+            dao.guideIndex(key.source, key.favs, key.category == null, key.category?.ids.orEmpty(), includeHidden)
+        }
+            .combine(settings.favouriteOrder) { channels, order ->
+                val visible = channels.filter {
+                    val category = AppSettings.categoryKey(it.sourceId, it.categoryId)
+                    category !in key.closed && (key.category == null || category in key.category.categoryKeys)
+                }
+                if (!key.favs || order.isEmpty()) visible else {
+                    val positions = HashMap<Long, Int>()
+                    order.forEachIndexed { position, id -> positions.putIfAbsent(id, position) }
+                    visible.sortedBy { positions[it.id] ?: Int.MAX_VALUE }
+                }
+            }.distinctUntilChanged()
+        return index.flatMapLatest { channels ->
+            if (!includeHidden) _nothingHere.value = channels.isEmpty() && key.category?.ids?.isEmpty() != true
+            val merged = key.playlistMode == AppSettings.PlaylistMode.MERGED
+            val picks = graph.diagnostics.picks.value
+            val slots = guideChannelSlots(channels, merged, picks)
+            val bare = GuideChannelRows(slots, emptyMap(), !merged)
+            if (slots.isEmpty()) return@flatMapLatest flowOf(bare)
+            combine(viewport, pinnedKey) { (first, last), pinned ->
+                GuideLoadWindow.load(first, last, slots.size, slots.indexOfFirst { it.key == pinned })
+            }.distinctUntilChanged().flatMapLatest { load ->
+                val indices = load.indices()
+                val ids = indices.flatMap { slots[it].variantIds }
+                changes.coalescedReads {
+                    ids.chunked(900).flatMap { dao.guidePage(it, includeHidden) }.associateBy { it.id }.let { page ->
+                        ids.mapNotNull(page::get)
+                    }
+                }
+                    .map { page ->
+                        val built = buildRows(page, emptyMap(), System.currentTimeMillis(), mergeChannels = merged, rawNames = !merged, picks = picks)
+                            .associateBy { if (merged) it.primary.groupKey.ifEmpty { it.primary.id } else it.primary.id }
+                        bare.withLoaded(buildMap {
+                            for (i in indices) {
+                                val primary = slots[i].primary
+                                val group = if (merged) primary.groupKey.ifEmpty { primary.id } else primary.id
+                                built[group]?.let { put(i, it.copy(guideKey = slots[i].key, channelIndex = slots[i])) }
+                            }
+                        })
+                    }.onStart {
+                        val cached = previous.get()
+                        emit(bare.withLoaded(buildMap {
+                            for (i in indices) {
+                                val slot = slots[i]
+                                cached[slot.key]?.takeIf { row ->
+                                    row.primary.id == slot.primary.id && row.variants.map { it.id } == slot.variantIds
+                                }?.let { row ->
+                                    val members = slot.members.associateBy { it.id }
+                                    fun refreshed(channel: Channel): Channel {
+                                        val member = members[channel.id] ?: return channel
+                                        return channel.copy(
+                                            favourite = member.favourite, customName = member.customName, hidden = member.hidden,
+                                        )
+                                    }
+                                    put(i, row.copy(channelIndex = slot, primary = refreshed(row.primary),
+                                        variants = row.variants.map(::refreshed)))
+                                }
+                            }
+                        }))
+                    }.onEach { current ->
+                        previous.set(current.loaded.values.associateBy { it.key })
+                    }
+            }
+        }
+    }
+
     /**
      * [bare] (rows with no programmes) with the guide window attached to the rows [GuideLoadWindow]
      * picks. Re-reads when the window moves on the half-hour, when the viewport crosses a page, when
@@ -761,7 +861,7 @@ class ChannelsViewModel(app: Application) : AndroidViewModel(app) {
     internal fun withGuide(bare: List<Row>): Flow<List<Row>> {
         if (bare.isEmpty()) return flowOf(bare)
         val load = combine(guideViewport, guidePinnedKey) { (first, last), pinnedKey ->
-            val pinned = if (pinnedKey == null) -1 else bare.indexOfFirst { it.key == pinnedKey }
+            val pinned = if (pinnedKey == null) -1 else bare.guideIndexOf(pinnedKey)
             GuideLoadWindow.load(first, last, bare.size, pinned)
         }.distinctUntilChanged()
         // Not combined with the minute tick: "now" is captured per build, and the guide's live
@@ -773,6 +873,8 @@ class ChannelsViewModel(app: Application) : AndroidViewModel(app) {
                 val guideIds = LinkedHashSet<String>()
                 indices.forEach { i -> bare[i].variants.forEach { guideIds.addAll(it.epgCandidates) } }
                 graph.epgRepository.observeWindowFor(guideIds, windowStart, windowStart + GUIDE_LOOKAHEAD_MILLIS)
+                    // Batches for off-screen channels invalidate the table too, but do not change this page.
+                    .distinctUntilChanged()
                     // An EPG sync invalidates the table once per batch it writes; a slow build only
                     // ever needs the newest read, never a queue of them.
                     .conflate()
@@ -781,16 +883,29 @@ class ChannelsViewModel(app: Application) : AndroidViewModel(app) {
                         val now = System.currentTimeMillis()
                         // Rows outside the loaded pages stay as they are (no programmes): only the
                         // loaded ones are rebuilt, and the list itself is one array of references.
-                        val out = ArrayList<Row>(bare)
-                        for (i in indices) out[i] = withProgrammes(bare[i], byEpgChannel, now)
-                        out
+                        if (bare is GuideChannelRows) {
+                            bare.withLoaded(bare.loaded.mapValues { (_, row) -> withProgrammes(row, byEpgChannel, now) })
+                        } else {
+                            val out = ArrayList<Row>(bare)
+                            for (i in indices) out[i] = withProgrammes(bare[i], byEpgChannel, now)
+                            out
+                        }
                     }
             }
         // Emit once per channel list, not on every viewport or guide-window change. The list also changes
         // with every star and every refresh: rows that had their programmes keep them until they are read again.
         return enriched
-            .onEach { rows -> rowsWithGuide = rows.filter { it.programmes.isNotEmpty() }.associateBy { it.key } }
-            .onStart { emit(bare.map { row -> rowsWithGuide[row.key]?.let(row::withProgrammesOf) ?: row }) }
+            .onEach { rows ->
+                val loaded = if (rows is GuideChannelRows) rows.loaded.values else rows
+                if (rows !is GuideChannelRows || loaded.isNotEmpty()) {
+                    rowsWithGuide = loaded.filter { it.programmes.isNotEmpty() }.associateBy { it.key }
+                }
+            }
+            .onStart {
+                emit(if (bare is GuideChannelRows) {
+                    bare.withLoaded(bare.loaded.mapValues { (_, row) -> rowsWithGuide[row.key]?.let(row::withProgrammesOf) ?: row })
+                } else bare.map { row -> rowsWithGuide[row.key]?.let(row::withProgrammesOf) ?: row })
+            }
     }
 
     /**
@@ -822,6 +937,7 @@ class ChannelsViewModel(app: Application) : AndroidViewModel(app) {
         reportProgress: Boolean = false,
         mergeChannels: Boolean = true,
         rawNames: Boolean = false,
+        picks: Map<Long, app.opentv.diagnostics.StreamStrength> = graph.diagnostics.picks.value,
     ): List<Row> {
         // Quality-variant folding is pure list work; the programmes, when given, arrive already read
         // for just these channels and grouped by guide id.
@@ -840,7 +956,6 @@ class ChannelsViewModel(app: Application) : AndroidViewModel(app) {
         // A snapshot, deliberately: a row is rebuilt when the channel list changes, not every time
         // a test finishes. The player asks again at the moment of tuning, so a stale row still
         // opens the right copy.
-        val picks = graph.diagnostics.picks.value
         return groups.values.map { group ->
             val variants = if (mergeChannels) {
                 // Best quality first; among equals, the copy that tested strongest.
@@ -1025,6 +1140,11 @@ class ChannelsViewModel(app: Application) : AndroidViewModel(app) {
 
     /** The [CategoryGroup.key] whose channels fill the manager's right pane; null = none picked. */
     val managerSelectedCategory = MutableStateFlow<String?>(null)
+    private val managerViewport = MutableStateFlow(0 to 0)
+    private val managerPinnedKey = MutableStateFlow<Any?>(null)
+
+    fun setManagerViewport(first: Int, last: Int) { managerViewport.value = first to last }
+    fun setManagerPinnedRow(key: Any?) { managerPinnedKey.value = key }
 
     /** Every provider, the switched-off ones too. */
     val sources: StateFlow<List<Source>> =
@@ -1071,16 +1191,10 @@ class ChannelsViewModel(app: Application) : AndroidViewModel(app) {
             .distinctUntilChanged()
             .flatMapLatest { (source, category, mode) ->
                 if (category == null || category.ids.isEmpty()) flowOf(emptyList())
-                else graph.catalogRepository.observeChannelsInIncludingHidden(source, category.ids)
-                    .map { channels ->
-                        buildRows(
-                            channels.filter(category::holds),
-                            emptyMap(),
-                            System.currentTimeMillis(),
-                            mergeChannels = (mode == AppSettings.PlaylistMode.MERGED),
-                            rawNames = (mode == AppSettings.PlaylistMode.ORIGINAL),
-                        )
-                    }
+                else pagedChannels(
+                    RowsKey(false, category, false, "", emptySet(), mode, source),
+                    includeHidden = true, viewport = managerViewport, pinnedKey = managerPinnedKey,
+                )
             }
             .flowOn(Dispatchers.Default)
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
@@ -1131,7 +1245,7 @@ class ChannelsViewModel(app: Application) : AndroidViewModel(app) {
      */
     fun moveFavourite(row: Row, delta: Int, toTop: Boolean = false) {
         val shown = rows.value
-        val index = shown.indexOfFirst { it.key == row.key }
+        val index = shown.guideIndexOf(row.key)
         val anchor = if (toTop) shown.firstOrNull() else shown.getOrNull(index + delta)
         if (index < 0 || anchor == null || anchor.key == row.key) return
         viewModelScope.launch {
@@ -1139,8 +1253,8 @@ class ChannelsViewModel(app: Application) : AndroidViewModel(app) {
             settings.setFavouriteOrder(
                 moveFavouriteIds(
                     all = all,
-                    moving = shown[index].variants.map { it.id },
-                    anchor = anchor.variants.map { it.id },
+                    moving = shown[index].variantIds,
+                    anchor = anchor.variantIds,
                     before = toTop || delta < 0,
                 ),
             )
@@ -1320,13 +1434,36 @@ class VodViewModel(app: Application) : AndroidViewModel(app) {
         sources.filterNot { it.enabled && if (kind == StreamKind.MOVIE) it.syncMovies else it.syncSeries }.map { it.id }.toSet()
     }.distinctUntilChanged()
 
-    val favouriteMovies: StateFlow<List<Movie>> =
-        graph.catalogRepository.observeFavouriteMovies()
-            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+    private val categoryScope = CoroutineScope(viewModelScope.coroutineContext + Dispatchers.Default)
+    private val favouriteMovieViewport = MutableStateFlow(-1 to -1)
+    private val favouriteSeriesViewport = MutableStateFlow(-1 to -1)
 
-    val favouriteSeries: StateFlow<List<Series>> =
-        graph.catalogRepository.observeFavouriteSeries()
-            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+    fun setFavouriteMovieViewport(first: Int, last: Int) { favouriteMovieViewport.value = first to last }
+    fun setFavouriteSeriesViewport(first: Int, last: Int) { favouriteSeriesViewport.value = first to last }
+
+    val favouriteMovies: StateFlow<List<Movie>> = run {
+        val dao = graph.database.movies()
+        val changes = graph.database.invalidationTracker.createFlow("movies", "sources")
+        pagedRows(
+            index = changes.coalescedReads(1_000) { dao.favouriteIndex() },
+            changes = changes, viewport = favouriteMovieViewport, id = { it.id }, recordId = { it.id },
+            matches = { item, movie -> item.name == movie.name && item.year == movie.year &&
+                item.sourceId == movie.sourceId && item.categoryId == movie.categoryId },
+            read = { dao.browsePage(it) }, rows = ::MovieFavouriteRows,
+        ).stateIn(categoryScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+    }
+
+    val favouriteSeries: StateFlow<List<Series>> = run {
+        val dao = graph.database.series()
+        val changes = graph.database.invalidationTracker.createFlow("series", "sources")
+        pagedRows(
+            index = changes.coalescedReads(1_000) { dao.favouriteIndex() },
+            changes = changes, viewport = favouriteSeriesViewport, id = { it.id }, recordId = { it.id },
+            matches = { item, series -> item.name == series.name && item.year == series.year &&
+                item.sourceId == series.sourceId && item.categoryId == series.categoryId },
+            read = { dao.browsePage(it) }, rows = ::SeriesCategoryRows,
+        ).stateIn(categoryScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+    }
 
     /** For My Views: what there is to carry on with, however long ago it was played, and what has been watched lately. */
     @OptIn(ExperimentalCoroutinesApi::class)
@@ -1516,15 +1653,36 @@ class VodViewModel(app: Application) : AndroidViewModel(app) {
             Category(id = list.key, sourceId = addon.id, name = addon.nameOf(list, addonKind), kind = kind, sortIndex = index)
         }
 
+    private val movieViewport = MutableStateFlow(0 to 0)
+    private val seriesViewport = MutableStateFlow(0 to 0)
+
+    fun setMovieViewport(first: Int, last: Int) { movieViewport.value = first to last }
+    fun setSeriesViewport(first: Int, last: Int) { seriesViewport.value = first to last }
+
     @OptIn(ExperimentalCoroutinesApi::class)
     val movies: StateFlow<List<Movie>> = combine(movieCategory, selectedVodSource) { category, sourceId ->
         category to sourceId
     }.flatMapLatest { (category, sourceId) ->
         if (category == null) flowOf(emptyList())
-        else graph.catalogRepository.observeMovies(category, sourceId)
+        else {
+            val dao = graph.database.movies()
+            val changes = graph.database.invalidationTracker.createFlow("movies", "sources")
+            pagedRows(
+                index = changes.coalescedReads(1_000) { movieCategorySlots(dao.browseIndex(category, sourceId)) },
+                changes = changes, viewport = movieViewport,
+                id = { it.primary.id }, recordId = { it.id },
+                matches = { slot, movie ->
+                    val item = slot.primary
+                    item.sourceId == movie.sourceId && item.categoryId == movie.categoryId &&
+                        item.name == movie.name && item.year == movie.year
+                },
+                read = { dao.browsePage(it) }, rows = ::MovieCategoryRows,
+            )
+        }
     }
+        .flowOn(Dispatchers.Default)
         .stateIn(
-            viewModelScope,
+            categoryScope,
             SharingStarted.WhileSubscribed(stopTimeoutMillis = 5_000, replayExpirationMillis = 0),
             emptyList(),
         )
@@ -1534,17 +1692,35 @@ class VodViewModel(app: Application) : AndroidViewModel(app) {
         category to sourceId
     }.flatMapLatest { (category, sourceId) ->
         if (category == null) flowOf(emptyList())
-        else graph.catalogRepository.observeSeries(category, sourceId)
+        else {
+            val dao = graph.database.series()
+            val changes = graph.database.invalidationTracker.createFlow("series", "sources")
+            pagedRows(
+                index = changes.coalescedReads(1_000) { dao.browseIndex(category, sourceId) },
+                changes = changes, viewport = seriesViewport,
+                id = { it.id }, recordId = { it.id },
+                matches = { item, series ->
+                    item.sourceId == series.sourceId && item.categoryId == series.categoryId &&
+                        item.name == series.name && item.year == series.year
+                },
+                read = { dao.browsePage(it) }, rows = ::SeriesCategoryRows,
+            )
+        }
     }
+        .flowOn(Dispatchers.Default)
         .stateIn(
-            viewModelScope,
+            categoryScope,
             SharingStarted.WhileSubscribed(stopTimeoutMillis = 5_000, replayExpirationMillis = 0),
             emptyList(),
         )
 
-    fun selectMovieCategory(id: String?) { movieCategory.value = id }
+    fun selectMovieCategory(id: String?) {
+        movieCategory.value = id
+    }
 
-    fun selectSeriesCategory(id: String?) { seriesCategory.value = id }
+    fun selectSeriesCategory(id: String?) {
+        seriesCategory.value = id
+    }
 
     /**
      * True when a Stremio add-on is set up that has streams for films, or hasn't said yet what it
@@ -1859,8 +2035,33 @@ class VodViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun episodes(series: Series) =
-        graph.catalogRepository.observeEpisodes(series.sourceId, series.seriesId)
+    private val episodeViewport = MutableStateFlow(-1 to -1)
+
+    fun setEpisodeViewport(first: Int, last: Int) { episodeViewport.value = first to last }
+
+    fun episodes(series: Series): Flow<List<Episode>> {
+        val dao = graph.database.episodes()
+        val changes = graph.database.invalidationTracker.createFlow("episodes")
+        return pagedRows(
+            index = changes.coalescedReads(1_000) { dao.browseIndex(series.sourceId, series.seriesId) },
+            changes = changes, viewport = episodeViewport, id = { it.id }, recordId = { it.id },
+            matches = { item, episode -> item.sourceId == episode.sourceId && item.seriesId == episode.seriesId &&
+                item.season == episode.season && item.episodeNumber == episode.episodeNumber && item.title == episode.title },
+            read = { dao.byIds(it) }, rows = ::EpisodeRows,
+        ).flowOn(Dispatchers.Default)
+    }
+
+    suspend fun episodeById(id: Long): Episode? = graph.database.episodes().byId(id)
+
+    fun episodePositions(series: Series, profileId: Long): Flow<Map<String, PlaybackPosition>> =
+        graph.database.invalidationTracker.createFlow("playback_positions", "episodes").coalescedReads {
+            graph.database.positions().forShow(profileId, series.sourceId, series.seriesId).associateBy { it.mediaKey }
+        }.flowOn(Dispatchers.Default)
+
+    fun episodeDownloadStates(series: Series): Flow<Map<String, app.opentv.data.model.DownloadStatus>> =
+        graph.database.invalidationTracker.createFlow("downloads", "episodes").coalescedReads {
+            graph.database.downloads().episodeMarks(series.sourceId, series.seriesId).associate { it.mediaKey to it.status }
+        }.flowOn(Dispatchers.Default)
 
     /** For the series detail screen: look the series up by row id. */
     fun seriesById(id: Long): kotlinx.coroutines.flow.Flow<Series?> =
@@ -1949,7 +2150,8 @@ class VodViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Rough size of [episodes] together, from measuring the first; null when the provider won't say. */
     suspend fun seasonSizeEstimate(episodes: List<Episode>): Long? {
-        val first = episodes.firstOrNull() ?: return null
+        val firstShown = episodes.firstOrNull() ?: return null
+        val first = if (firstShown.streamUrl.isEmpty()) episodeById(firstShown.id) ?: return null else firstShown
         val sample = app.opentv.data.work.Downloads.probeSize(getApplication(), first.streamUrl, first.sourceId)
         return app.opentv.data.work.DownloadSizes.seasonEstimate(sample, episodes.size)
     }
@@ -1988,14 +2190,15 @@ class VodViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private suspend fun queueEpisode(ep: Episode, series: Series?) {
+        val episode = if (ep.streamUrl.isEmpty()) episodeById(ep.id) ?: return else ep
         run {
             app.opentv.data.work.Downloads.start(
-                getApplication(), "ep:${ep.id}",
-                ep.numberedTitle,
-                ep.stillUrl ?: series?.posterUrl,
-                ep.streamUrl, ep.sourceId, null,
-                year = series?.year, genre = series?.genre, plot = ep.plot,
-                seriesTitle = series?.displayTitle, season = ep.season, episodeNumber = ep.episodeNumber,
+                getApplication(), "ep:${episode.id}",
+                episode.numberedTitle,
+                episode.stillUrl ?: series?.posterUrl,
+                episode.streamUrl, episode.sourceId, null,
+                year = series?.year, genre = series?.genre, plot = episode.plot,
+                seriesTitle = series?.displayTitle, season = episode.season, episodeNumber = episode.episodeNumber,
             )
         }
     }

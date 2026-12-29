@@ -93,8 +93,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.buffer
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.launch
 
 /**
@@ -121,7 +124,6 @@ fun RadioPage(onOpenStation: (channelId: Long) -> Unit, onOpenSearch: () -> Unit
             delay(GuideClock.millisUntilNextMinute(nowMillis))
         }
     }
-    val airing by rememberAiring(list, nowMillis)
 
     // The card opened last: the remote is back on it when the viewer comes back.
     var opened by rememberSaveable { mutableStateOf<String?>(null) }
@@ -166,6 +168,7 @@ fun RadioPage(onOpenStation: (channelId: Long) -> Unit, onOpenSearch: () -> Unit
             val rows = remember(list, columns) { radioRows(list, columns) }
             val current by rememberUpdatedState(rows)
             val listState = rememberLazyListState()
+            val airing by rememberAiring(rows, listState, nowMillis)
             val dpad = remember { LazyListDpadFocus() }
             val openedFocus = remember { FocusRequester() }
 
@@ -274,25 +277,33 @@ fun RadioPage(onOpenStation: (channelId: Long) -> Unit, onOpenSearch: () -> Unit
     }
 }
 
-/** The programmes of the next few hours on the stations of [list], by station id. */
+/** The next few hours for visible station rows and a small prefetch margin, by station id. */
 @Composable
-private fun rememberAiring(list: RadioList, nowMillis: Long): State<Map<Long, List<Programme>>> {
+@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+private fun rememberAiring(
+    rows: List<RadioRow>,
+    listState: androidx.compose.foundation.lazy.LazyListState,
+    nowMillis: Long,
+): State<Map<Long, List<Programme>>> {
     val context = LocalContext.current
     val window = nowMillis / WINDOW_STEP_MILLIS
-    return produceState(emptyMap(), list, window) {
-        val stations = list.sections.flatMap { it.stations }.distinctBy { it.id }
+    return produceState(emptyMap(), rows, listState, window) {
         val from = window * WINDOW_STEP_MILLIS
-        ServiceLocator.get(context).epgRepository
-            .observeWindowFor(stations.flatMapTo(LinkedHashSet()) { it.guideIds }, from, from + WINDOW_MILLIS)
-            .map { airingOn(stations, it) }
+        androidx.compose.runtime.snapshotFlow {
+            val visible = listState.layoutInfo.visibleItemsInfo
+            radioAiringStations(rows, visible.firstOrNull()?.index ?: 0, visible.lastOrNull()?.index ?: 0)
+        }.distinctUntilChanged().flatMapLatest { stations ->
+            ServiceLocator.get(context).epgRepository
+                .observeWindowFor(stations.flatMapTo(LinkedHashSet()) { it.guideIds }, from, from + WINDOW_MILLIS)
+                .map { airingOn(stations, it) }
+                .onStart {
+                    val ids = stations.mapTo(HashSet()) { it.id }
+                    emit(value.filterKeys { it in ids })
+                }
+        }
             .flowOn(Dispatchers.Default)
-            // No buffer: while a guide is being loaded the table changes many times a second, and the
-            // next look at it waits until this one has been on screen for a while.
             .buffer(Channel.RENDEZVOUS)
-            .collect {
-                value = it
-                delay(REFRESH_MILLIS)
-            }
+            .collect { value = it }
     }
 }
 
@@ -407,4 +418,3 @@ private const val FOCUS_TRIES = 10
 /** Far enough ahead to find the next programme behind a long one. */
 private const val WINDOW_MILLIS = 8 * 3_600_000L
 private const val WINDOW_STEP_MILLIS = 30 * 60_000L
-private const val REFRESH_MILLIS = 5_000L

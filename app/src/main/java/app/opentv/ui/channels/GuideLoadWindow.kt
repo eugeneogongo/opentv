@@ -14,16 +14,13 @@ package app.opentv.ui.channels
  * every channel (300,000 of them, twice over while a Refresh rebuilt the list) and a TV stick's
  * heap ran out (0.15.2).
  *
- * So a short list (one category, favourites, a search) keeps the old behaviour and loads everything,
- * and a long one loads the programmes of the rows on screen plus a margin either side, in pages so
- * that moving one row does not re-read the guide. The highlighted row is always loaded too, so the
- * info pane, the channel menu and "Record what's on now" never see an empty row. However big the
- * provider, the guide holds at most [FULL_LOAD_ROWS] rows' programmes, or a few pages plus one.
+ * Every list loads programmes only for the rows on screen plus a margin either side, in pages so
+ * that moving one row does not re-read the guide. A category is not an exception: loading hundreds
+ * of off-screen channels still delays startup and repeats work during an XML refresh.
+ * The highlighted row is always loaded too, so the info pane, the channel menu and
+ * "Record what's on now" never see an empty row.
  */
 object GuideLoadWindow {
-
-    /** Lists up to this long are loaded whole, exactly as before paging existed. */
-    const val FULL_LOAD_ROWS = 400
 
     /** Rows per page; the loaded range only moves when the viewport crosses a page boundary. */
     const val PAGE_ROWS = 50
@@ -51,7 +48,6 @@ object GuideLoadWindow {
      */
     fun load(firstVisible: Int, lastVisible: Int, size: Int, pinnedIndex: Int = -1): Load {
         if (size <= 0) return Load(IntRange.EMPTY)
-        if (size <= FULL_LOAD_ROWS) return Load(0 until size)
         val last = size - 1
         // The viewport can be stale for a moment (the list just changed under it): clamp, never fail.
         val first = firstVisible.coerceIn(0, last)

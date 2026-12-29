@@ -80,6 +80,8 @@ import app.opentv.ui.ComesBack
 import app.opentv.ui.rememberListStateAtStart
 import app.opentv.ui.rememberWayBack
 import coil3.compose.AsyncImage
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 
 /**
  * Movies: a row-based home — Continue Watching, Recommended, Recently added and a row per genre.
@@ -125,6 +127,7 @@ fun MoviesScreen(
     LaunchedEffect(categories, browseCategory) {
         if (browseCategory != null && categories.isNotEmpty() && categories.none { it.browseKey() == browseCategory }) {
             browseCategory = null
+            viewModel.selectMovieCategory(null)
         }
     }
 
@@ -184,7 +187,11 @@ fun MoviesScreen(
             viewModel.selectVodSource(category.sourceId)
             viewModel.selectMovieCategory(category.id)
         },
-        onChoose = { id -> browseCategory = null; viewModel.selectVodSource(id) },
+        onChoose = { id ->
+            browseCategory = null
+            viewModel.selectMovieCategory(null)
+            viewModel.selectVodSource(id)
+        },
         onOpenSearch = onOpenSearch,
         resume = resume,
         onResume = onResume,
@@ -286,6 +293,7 @@ fun SeriesScreen(
     LaunchedEffect(categories, browseCategory) {
         if (browseCategory != null && categories.isNotEmpty() && categories.none { it.browseKey() == browseCategory }) {
             browseCategory = null
+            viewModel.selectSeriesCategory(null)
         }
     }
 
@@ -295,7 +303,7 @@ fun SeriesScreen(
     val pane: @Composable (Modifier) -> Unit = { modifier ->
         Box(modifier) {
             when {
-                browseCategory != null -> SeriesCategoryGrid(categorySeries, onOpenSeries)
+                browseCategory != null -> SeriesCategoryGrid(categorySeries, viewModel, onOpenSeries)
                 !hasContent -> when {
                     vodLoading || isSyncing || rowsLoading -> LoadingVod(stringResource(R.string.vod_loading_shows))
                     hasSources && loadFailure != null -> VodLoadFailed(
@@ -340,7 +348,11 @@ fun SeriesScreen(
             viewModel.selectVodSource(category.sourceId)
             viewModel.selectSeriesCategory(category.id)
         },
-        onChoose = { id -> browseCategory = null; viewModel.selectVodSource(id) },
+        onChoose = { id ->
+            browseCategory = null
+            viewModel.selectSeriesCategory(null)
+            viewModel.selectVodSource(id)
+        },
         onOpenSearch = onOpenSearch,
         resume = resume,
         onResume = onResume,
@@ -446,12 +458,14 @@ fun MyViewScreen(
             item(key = "favourites-header") { SectionHeader(stringResource(R.string.my_view_favourites)) }
             if (favMovies.isNotEmpty()) {
                 item(key = "favourites-movies") {
-                    MoviePosterRow(stringResource(R.string.my_view_movies), favMovies, onOpenMovie)
+                    PagedMoviePosterRow(stringResource(R.string.my_view_movies), favMovies,
+                        viewModel, viewModel::setFavouriteMovieViewport, onOpenMovie)
                 }
             }
             if (favSeries.isNotEmpty()) {
                 item(key = "favourites-shows") {
-                    SeriesPosterRow(stringResource(R.string.my_view_shows), favSeries, onOpenSeries)
+                    PagedSeriesPosterRow(stringResource(R.string.my_view_shows), favSeries,
+                        viewModel, viewModel::setFavouriteSeriesViewport, onOpenSeries)
                 }
             }
         }
@@ -541,15 +555,27 @@ private fun HistoryPosterRow(
 @Composable
 private fun MovieCategoryGrid(movies: List<Movie>, viewModel: VodViewModel, onOpenMovie: (Movie) -> Unit) {
     if (movies.isEmpty()) { LoadingVod(stringResource(R.string.vod_loading_movies)); return }
-    val groups = remember(movies) { viewModel.collapseVariants(movies) }
+    val paged = movies as? MovieCategoryRows
+    val groups = remember(movies) { if (paged == null) viewModel.collapseVariants(movies) else emptyList() }
+    val state = androidx.compose.foundation.lazy.grid.rememberLazyGridState()
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
+    LaunchedEffect(state) {
+        androidx.compose.runtime.snapshotFlow {
+            val visible = state.layoutInfo.visibleItemsInfo
+            (visible.firstOrNull()?.index ?: 0) to (visible.lastOrNull()?.index ?: 0)
+        }.collect { (first, last) -> viewModel.setMovieViewport(first, last) }
+    }
     LazyVerticalGrid(
+        state = state,
         columns = GridCells.Adaptive(minSize = 140.dp),
         contentPadding = PaddingValues(16.dp),
         horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
         modifier = Modifier.fillMaxSize(),
     ) {
-        gridItems(groups, key = { it.primary.id }) { group ->
+        items(count = if (paged == null) groups.size else paged.size,
+            key = { if (paged == null) groups[it].primary.id else paged.index[it].primary.id }) { position ->
+            val group = if (paged == null) groups[position] else paged.group(position)
             val quality = group.variants.firstOrNull()?.qualityLabel?.takeIf { it.isNotBlank() }
             val badge = quality
                 ?: if (group.hasMultipleQualities) {
@@ -563,7 +589,11 @@ private fun MovieCategoryGrid(movies: List<Movie>, viewModel: VodViewModel, onOp
                 subtitle = group.primary.year?.toString(),
                 rating = group.primary.rating,
                 qualityBadge = badge,
-                onClick = { onOpenMovie(group.primary) },
+                onClick = {
+                    if (paged != null && position !in paged.loaded) {
+                        scope.launch { viewModel.movieById(group.primary.id)?.let(onOpenMovie) }
+                    } else onOpenMovie(group.primary)
+                },
             )
         }
     }
@@ -571,22 +601,38 @@ private fun MovieCategoryGrid(movies: List<Movie>, viewModel: VodViewModel, onOp
 
 /** One category's shows as a poster grid. */
 @Composable
-private fun SeriesCategoryGrid(series: List<Series>, onOpenSeries: (Series) -> Unit) {
+private fun SeriesCategoryGrid(series: List<Series>, viewModel: VodViewModel, onOpenSeries: (Series) -> Unit) {
     if (series.isEmpty()) { LoadingVod(stringResource(R.string.vod_loading_shows)); return }
+    val state = androidx.compose.foundation.lazy.grid.rememberLazyGridState()
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
+    LaunchedEffect(state) {
+        androidx.compose.runtime.snapshotFlow {
+            val visible = state.layoutInfo.visibleItemsInfo
+            (visible.firstOrNull()?.index ?: 0) to (visible.lastOrNull()?.index ?: 0)
+        }.collect { (first, last) -> viewModel.setSeriesViewport(first, last) }
+    }
     LazyVerticalGrid(
+        state = state,
         columns = GridCells.Adaptive(minSize = 140.dp),
         contentPadding = PaddingValues(16.dp),
         horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
         modifier = Modifier.fillMaxSize(),
     ) {
-        gridItems(series, key = { it.id }) { item ->
+        items(count = series.size, key = { position ->
+            if (series is SeriesCategoryRows) series.index[position].id else series[position].id
+        }) { position ->
+            val item = series[position]
             PosterCard(
                 title = item.displayTitle,
                 posterUrl = item.posterUrl,
                 subtitle = item.year?.toString(),
                 rating = item.rating,
-                onClick = { onOpenSeries(item) },
+                onClick = {
+                    if (series is SeriesCategoryRows && position !in series.loaded) {
+                        scope.launch { viewModel.seriesById(item.id).first()?.let(onOpenSeries) }
+                    } else onOpenSeries(item)
+                },
             )
         }
     }
@@ -596,11 +642,24 @@ private fun SeriesCategoryGrid(series: List<Series>, onOpenSeries: (Series) -> U
 
 /** A titled horizontal shelf of movie poster cards. Shared by the home and the detail's "more like this". */
 @Composable
-internal fun MoviePosterRow(title: String, movies: List<Movie>, onOpenMovie: (Movie) -> Unit) {
+internal fun MoviePosterRow(title: String, movies: List<Movie>, onOpenMovie: (Movie) -> Unit) =
+    PagedMoviePosterRow(title, movies, null, null, onOpenMovie)
+
+@Composable
+private fun PagedMoviePosterRow(
+    title: String,
+    movies: List<Movie>,
+    viewModel: VodViewModel?,
+    onViewport: ((Int, Int) -> Unit)?,
+    onOpenMovie: (Movie) -> Unit,
+) {
+    val state = rememberListStateAtStart()
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
+    ShelfViewport(state, onViewport)
     Column(Modifier.fillMaxWidth()) {
         SectionHeader(title)
         LazyRow(
-            state = rememberListStateAtStart(),
+            state = state,
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
@@ -610,7 +669,11 @@ internal fun MoviePosterRow(title: String, movies: List<Movie>, onOpenMovie: (Mo
                     posterUrl = movie.posterUrl,
                     subtitle = movie.year?.toString(),
                     rating = movie.rating,
-                    onClick = { onOpenMovie(movie) },
+                    onClick = {
+                        if (viewModel != null && movie.streamUrl.isEmpty()) {
+                            scope.launch { viewModel.movieById(movie.id)?.let(onOpenMovie) }
+                        } else onOpenMovie(movie)
+                    },
                 )
             }
         }
@@ -619,11 +682,24 @@ internal fun MoviePosterRow(title: String, movies: List<Movie>, onOpenMovie: (Mo
 
 /** A titled horizontal shelf of series poster cards. */
 @Composable
-internal fun SeriesPosterRow(title: String, series: List<Series>, onOpenSeries: (Series) -> Unit) {
+internal fun SeriesPosterRow(title: String, series: List<Series>, onOpenSeries: (Series) -> Unit) =
+    PagedSeriesPosterRow(title, series, null, null, onOpenSeries)
+
+@Composable
+private fun PagedSeriesPosterRow(
+    title: String,
+    series: List<Series>,
+    viewModel: VodViewModel?,
+    onViewport: ((Int, Int) -> Unit)?,
+    onOpenSeries: (Series) -> Unit,
+) {
+    val state = rememberListStateAtStart()
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
+    ShelfViewport(state, onViewport)
     Column(Modifier.fillMaxWidth()) {
         SectionHeader(title)
         LazyRow(
-            state = rememberListStateAtStart(),
+            state = state,
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
@@ -633,10 +709,31 @@ internal fun SeriesPosterRow(title: String, series: List<Series>, onOpenSeries: 
                     posterUrl = item.posterUrl,
                     subtitle = item.year?.toString(),
                     rating = item.rating,
-                    onClick = { onOpenSeries(item) },
+                    onClick = {
+                        if (viewModel != null && item.seriesId.isEmpty()) {
+                            scope.launch { viewModel.seriesById(item.id).first()?.let(onOpenSeries) }
+                        } else onOpenSeries(item)
+                    },
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun ShelfViewport(
+    state: androidx.compose.foundation.lazy.LazyListState,
+    onViewport: ((Int, Int) -> Unit)?,
+) {
+    LaunchedEffect(state, onViewport) {
+        if (onViewport == null) return@LaunchedEffect
+        androidx.compose.runtime.snapshotFlow {
+            val visible = state.layoutInfo.visibleItemsInfo
+            (visible.firstOrNull()?.index ?: -1) to (visible.lastOrNull()?.index ?: -1)
+        }.collect { (first, last) -> onViewport(first, last) }
+    }
+    androidx.compose.runtime.DisposableEffect(onViewport) {
+        onDispose { onViewport?.invoke(-1, -1) }
     }
 }
 

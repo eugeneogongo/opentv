@@ -65,14 +65,36 @@ import coil3.compose.AsyncImage
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.flowOn
+import app.opentv.data.repo.coalescedReads
+import app.opentv.ui.paging.RecordingRows
+import app.opentv.ui.paging.ListDemand
+import app.opentv.ui.paging.pagedRows
 import kotlinx.coroutines.launch
 
 class RecordingsViewModel(app: Application) : AndroidViewModel(app) {
     private val graph = ServiceLocator.get(app)
 
-    val recordings: StateFlow<List<Recording>> =
-        graph.recordingRepository.observeAll()
+    private val demand = MutableStateFlow<Set<Long>>(emptySet())
+    fun setDemand(ids: Set<Long>) { demand.value = ids }
+
+    val recordings: StateFlow<List<Recording>> = run {
+        val dao = graph.database.recordings()
+        val changes = graph.database.invalidationTracker.createFlow("recordings")
+        pagedRows(
+            index = changes.coalescedReads(1_000) { dao.browseIndex() },
+            changes = changes, viewport = flowOf(-1 to -1), id = { it.id }, recordId = { it.id },
+            matches = { item, recording -> item.status == recording.status && item.title == recording.title &&
+                item.sourceId == recording.sourceId && item.scheduledStartMillis == recording.scheduledStartMillis },
+            read = { dao.browsePage(it) }, rows = ::RecordingRows,
+            requested = demand, alwaysLoaded = {
+                it.status == RecordingStatus.SCHEDULED || it.status == RecordingStatus.RECORDING
+            },
+        ).flowOn(kotlinx.coroutines.Dispatchers.Default)
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+    }
 
     val reminders: StateFlow<List<Reminder>> =
         graph.reminderRepository.observeAll()
@@ -95,7 +117,9 @@ class RecordingsViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Re-attempt a failed/interrupted recording (re-arms a future booking or restarts a live one). */
     fun retry(recording: Recording) {
-        viewModelScope.launch { graph.recordingEngine.retry(recording) }
+        viewModelScope.launch {
+            graph.recordingRepository.byId(recording.id)?.let { graph.recordingEngine.retry(it) }
+        }
     }
 
     /** Delete a series link and cancel its future (not-yet-started) bookings. */
@@ -112,10 +136,15 @@ class RecordingsViewModel(app: Application) : AndroidViewModel(app) {
 
     fun delete(recording: Recording) {
         viewModelScope.launch {
-            if (recording.status == RecordingStatus.RECORDING) graph.recordingEngine.stop(recording.id)
-            RecordingStorage.delete(getApplication(), graph.settings, recording.filePath)
-            graph.recordingRepository.delete(recording.id)
+            val actual = graph.recordingRepository.byId(recording.id) ?: return@launch
+            if (actual.status == RecordingStatus.RECORDING) graph.recordingEngine.stop(actual.id)
+            RecordingStorage.delete(getApplication(), graph.settings, actual.filePath)
+            graph.recordingRepository.delete(actual.id)
         }
+    }
+
+    fun play(recording: Recording, onPlay: (Recording) -> Unit) {
+        viewModelScope.launch { graph.recordingRepository.byId(recording.id)?.let(onPlay) }
     }
 }
 
@@ -130,9 +159,18 @@ fun RecordingsScreen(onPlay: (Recording) -> Unit) {
     val now = System.currentTimeMillis()
     val upcomingReminders = reminders.filter { !it.fired && it.endUtcMillis > now }
     // Split bookings from the library so "what's coming up" reads separately from "what I have".
-    val scheduled = recordings.filter { it.status == RecordingStatus.SCHEDULED }
+    val indexed = recordings as? RecordingRows
+    val scheduled = (if (indexed != null) indexed.select { it.status == RecordingStatus.SCHEDULED }
+        else recordings.filter { it.status == RecordingStatus.SCHEDULED })
         .sortedBy { it.scheduledStartMillis }
-    val recorded = recordings.filter { it.status != RecordingStatus.SCHEDULED }
+    val recorded = if (indexed != null) indexed.select { it.status != RecordingStatus.SCHEDULED }
+        else recordings.filter { it.status != RecordingStatus.SCHEDULED }
+    val recordedIndex = (recorded as? RecordingRows)?.index
+    val listState = androidx.compose.foundation.lazy.rememberLazyListState()
+    val orderedIds = remember(recordedIndex ?: recorded) {
+        recordedIndex?.map { it.id } ?: recorded.map { it.id }
+    }
+    ListDemand(listState, orderedIds, viewModel::setDemand)
     val profileNames = profiles.associate { it.id to it.name }
     val showProfiles = profiles.size > 1
     // Flag scheduled bookings that overlap *on the same provider* — that's the real single-
@@ -168,7 +206,7 @@ fun RecordingsScreen(onPlay: (Recording) -> Unit) {
                 )
             }
         } else {
-            LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            LazyColumn(state = listState, verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 if (upcomingReminders.isNotEmpty()) {
                     item(key = "reminders-header") { SectionHeader(stringResource(R.string.rec_upcoming_reminders)) }
                     items(upcomingReminders, key = { "rem-${it.id}" }) { rem ->
@@ -204,12 +242,13 @@ fun RecordingsScreen(onPlay: (Recording) -> Unit) {
                 }
                 if (recorded.isNotEmpty()) {
                     item(key = "recorded-header") { SectionHeader(stringResource(R.string.rec_section_recorded)) }
-                    items(recorded, key = { it.id }) { rec ->
+                    items(recorded.size, key = { recordedIndex?.get(it)?.id ?: recorded[it].id }) { index ->
+                        val rec = recorded[index]
                         RecordingRow(
                             recording = rec,
                             profileNames = profileNames,
                             showProfiles = showProfiles,
-                            onPlay = { onPlay(rec) },
+                            onPlay = { viewModel.play(rec, onPlay) },
                             onStop = { viewModel.stop(rec.id) },
                             onRetry = { viewModel.retry(rec) },
                             onDelete = { viewModel.delete(rec) },

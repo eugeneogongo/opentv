@@ -734,14 +734,20 @@ private fun ChannelPickerDialog(
     LaunchedEffect(Unit) {
         // The list being browsed in the guide, when there is one, otherwise favourites — the same
         // lists the player zaps through, so the order is familiar — then every other channel.
-        val all = graph.catalogRepository.listedChannels()
-            .map { PlaybackQueue.Item(it.id, it.shownName(rawNames), it.logoUrl, it.channelNumber) }
         val first = PlaybackQueue.items.ifEmpty {
-            graph.catalogRepository.listedFavourites()
-                .map { PlaybackQueue.Item(it.id, it.shownName(rawNames), it.logoUrl, it.channelNumber) }
+            PlaybackQueue.lazyItems(graph.catalogRepository.listedNavigationFavourites(), { it.id }) {
+                PlaybackQueue.Item(it.id, it.shownName(rawNames), it.logoUrl, it.channelNumber)
+            }
         }
-        val firstIds = first.mapTo(HashSet()) { it.id }
-        items = (first + all.filter { it.id !in firstIds }).take(PICKER_LIMIT)
+        val leading = first.take(PICKER_LIMIT)
+        val firstIds = leading.mapTo(HashSet()) { it.id }
+        val remaining = PICKER_LIMIT - leading.size
+        val all = if (remaining == 0) emptyList() else {
+            graph.catalogRepository.listedNavigationChannels(limit = PICKER_LIMIT + firstIds.size)
+                .asSequence().filter { it.id !in firstIds }.take(remaining)
+                .map { PlaybackQueue.Item(it.id, it.shownName(rawNames), it.logoUrl, it.channelNumber) }.toList()
+        }
+        items = leading + all
     }
     MenuDialog(stringResource(R.string.mv_pick_channel), onDismiss, scrollable = false) { first ->
         val list = items

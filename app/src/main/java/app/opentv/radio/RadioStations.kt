@@ -13,6 +13,7 @@ import app.opentv.data.model.StreamKind
 import app.opentv.data.model.shownName
 import app.opentv.data.parser.ChannelNameNormalizer
 import app.opentv.data.repo.CatalogRepository
+import app.opentv.data.repo.coalescedReads
 import app.opentv.data.repo.ViewerRules
 import app.opentv.data.repo.inFavouriteOrder
 import app.opentv.data.repo.liveGroupKey
@@ -27,6 +28,7 @@ import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.stateIn
 
 /** One station as it is listed: every copy of it the providers have, the one that plays first. */
@@ -147,22 +149,39 @@ data class RadioList(val sections: List<RadioSection>) {
  * The stations, kept up to date while anything is looking at them. One for the whole app: the tab bar
  * asks whether there are any, the page lists them and the player steps through them.
  */
-class RadioStations(catalog: CatalogRepository, settings: AppSettings, scope: CoroutineScope) {
+class RadioStations(
+    catalog: CatalogRepository,
+    settings: AppSettings,
+    scope: CoroutineScope,
+    changes: Flow<*>? = null,
+) {
+    @OptIn(ExperimentalCoroutinesApi::class)
+    val offered: StateFlow<Boolean?> = settings.liveEnabled.flatMapLatest { on ->
+        if (!on) return@flatMapLatest flowOf(false)
+        val refs = if (changes == null) catalog.observeRadioRefs()
+            else changes.coalescedReads(1_000) { catalog.radioRefs() }
+        combine(refs, catalog.observeVisible()) { stations, visible ->
+            stations.any { visible.shows(it.sourceId, it.categoryId, it.streamId) }
+        }
+    }.distinctUntilChanged().flowOn(Dispatchers.Default)
+        .stateIn(scope, SharingStarted.WhileSubscribed(STOP_AFTER_MILLIS), null)
 
     /** Null until the database has been read once, so that "none" is never mistaken for "not yet". */
     val list: StateFlow<RadioList?> =
-        observe(catalog, settings).stateIn(scope, SharingStarted.WhileSubscribed(STOP_AFTER_MILLIS), null)
+        observe(catalog, settings, changes).stateIn(scope, SharingStarted.WhileSubscribed(STOP_AFTER_MILLIS), null)
 
     companion object {
         private const val STOP_AFTER_MILLIS = 5_000L
 
         /** Stations are part of Live TV: with that section switched off there are none. */
         @OptIn(ExperimentalCoroutinesApi::class)
-        internal fun observe(catalog: CatalogRepository, settings: AppSettings): Flow<RadioList> =
+        internal fun observe(catalog: CatalogRepository, settings: AppSettings, changes: Flow<*>? = null): Flow<RadioList> =
             settings.liveEnabled.flatMapLatest { on ->
                 if (!on) return@flatMapLatest flowOf(RadioList.EMPTY)
+                val stations = if (changes == null) catalog.observeRadioStationIndex()
+                    else changes.coalescedReads(1_000) { catalog.radioStationIndex() }
                 combine(
-                    catalog.observeRadioStations(),
+                    stations,
                     catalog.observeCategories(StreamKind.LIVE),
                     ViewerRules.observe(settings),
                     settings.playlistMode,

@@ -268,31 +268,48 @@ fun SeriesDetailScreen(
     }
 
     val s = series
-    val episodes by (s?.let { viewModel.episodes(it) } ?: viewModel.noEpisodes)
-        .collectAsState(initial = emptyList())
+    val episodeFlow = remember(s?.id) { s?.let { viewModel.episodes(it) } ?: viewModel.noEpisodes }
+    val episodes by episodeFlow.collectAsState(initial = emptyList())
 
     if (s == null) { LoadingDetail(); return }
 
     // Group episodes by season (seasons ascending, episodes ordered within each) — the classic
     // "episode-by-season" list.
-    val seasons = remember(episodes) {
-        episodes.groupBy { it.season }
-            .mapValues { (_, eps) -> eps.sortedBy { it.episodeNumber } }
-            .toSortedMap()
+    val navigation = remember(episodes) {
+        (episodes as? EpisodeRows)?.index ?: episodes.map {
+            app.opentv.data.db.EpisodeBrowseIndex(it.id, it.sourceId, it.seriesId, it.season, it.episodeNumber, it.title)
+        }
+    }
+    val seasons = remember(navigation) {
+        navigation.indices.groupBy { navigation[it].season }.toSortedMap()
     }
 
     var seasonToDownload by remember(s.id) { mutableStateOf<Int?>(null) }
-    val downloads by viewModel.downloadsByKey().collectAsState(initial = emptyMap())
+    val downloads by remember(s.id) { viewModel.episodeDownloadStates(s) }.collectAsState(initial = emptyMap())
     // What has been watched, for the tick and the progress line on each episode.
     val watchContext = LocalContext.current
     val watchGraph = remember { app.opentv.core.ServiceLocator.get(watchContext) }
     val watchProfile by watchGraph.settings.activeProfileId.collectAsState()
     val watchScope = rememberCoroutineScope()
-    val positions by remember(watchProfile) {
-        watchGraph.playbackPositions.observeEpisodes(watchProfile).map { list -> list.associateBy { it.mediaKey } }
+    val positions by remember(s.id, watchProfile) {
+        viewModel.episodePositions(s, watchProfile)
     }.collectAsState(initial = emptyMap())
 
-    val next = remember(episodes, positions) { nextUp(episodes, positions) }
+    val next = remember(navigation, positions) {
+        nextUp(navigation, positions, { "ep:${it.id}" }, { it.season }, { it.episodeNumber })
+    }
+    val listState = androidx.compose.foundation.lazy.rememberLazyListState()
+    LaunchedEffect(listState, navigation) {
+        val indices = navigation.withIndex().associate { it.value.id to it.index }
+        androidx.compose.runtime.snapshotFlow {
+            listState.layoutInfo.visibleItemsInfo.mapNotNull { item -> (item.key as? Long)?.let(indices::get) }
+        }.collect { visible ->
+            viewModel.setEpisodeViewport(visible.minOrNull() ?: -1, visible.maxOrNull() ?: -1)
+        }
+    }
+    androidx.compose.runtime.DisposableEffect(viewModel) {
+        onDispose { viewModel.setEpisodeViewport(-1, -1) }
+    }
     // The remote's highlight belongs on the button that carries on with the show. That one isn't
     // there until the episodes are, so it waits on the next, unless the viewer has moved on by then.
     var placed by remember(s.id) { mutableStateOf(false) }
@@ -305,8 +322,8 @@ fun SeriesDetailScreen(
 
     seasonToDownload?.let { season ->
         // Only what isn't already in the Library (or on its way there) is counted and queued.
-        val eps = seasons[season].orEmpty().filter { ep ->
-            downloads["ep:${ep.id}"].let { it == null || it.status == DownloadStatus.FAILED }
+        val eps = seasons[season].orEmpty().map { episodes[it] }.filter { ep ->
+            downloads["ep:${ep.id}"].let { it == null || it == DownloadStatus.FAILED }
         }
         SeasonDownloadDialog(
             season = season,
@@ -318,7 +335,7 @@ fun SeriesDetailScreen(
         )
     }
 
-    LazyColumn(Modifier.fillMaxSize()) {
+    LazyColumn(Modifier.fillMaxSize(), state = listState) {
         item(key = "header") {
             DetailBackdrop(title = s.displayTitle, backdropUrl = s.backdropUrl, posterUrl = s.posterUrl, meta = seriesMeta(s)) {
                 if (next != null) {
@@ -329,7 +346,11 @@ fun SeriesDetailScreen(
                         label = "$verb · S${ep.season}E${ep.episodeNumber}",
                         primary = true,
                         modifier = Modifier.focusRequester(playFocus),
-                    ) { onPlayEpisode("ep:${ep.id}", ep.streamUrl, ep.numberedTitle) }
+                    ) {
+                        watchScope.launch {
+                            viewModel.episodeById(ep.id)?.let { onPlayEpisode("ep:${it.id}", it.streamUrl, it.numberedTitle) }
+                        }
+                    }
                 }
                 DetailButton(
                     icon = if (s.favourite) Icons.Filled.Star else Icons.Outlined.StarOutline,
@@ -361,28 +382,40 @@ fun SeriesDetailScreen(
                 )
             }
         } else {
-            seasons.forEach { (season, eps) ->
+            seasons.forEach { (season, indices) ->
                 item(key = "season:$season") {
-                    SeasonHeader(season, watchedOf(eps, positions, { "ep:${it.id}" }, { it.episodeNumber })) {
+                    SeasonHeader(season, watchedOf(indices.map { navigation[it] }, positions,
+                        { "ep:${it.id}" }, { it.episodeNumber })) {
                         SeasonDownloadButton { seasonToDownload = season }
                     }
                 }
-                items(eps, key = { it.id }) { ep ->
+                items(indices.size, key = { navigation[indices[it]].id }) { positionInSeason ->
+                    val ep = episodes[indices[positionInSeason]]
                     val key = "ep:${ep.id}"
                     val position = positions[key]
-                    val playElsewhere = { ExternalPlayer.playVod(watchContext, ep.streamUrl, ep.numberedTitle, VOD_USER_AGENT) }
+                    val playElsewhere: () -> Unit = {
+                        watchScope.launch {
+                            viewModel.episodeById(ep.id)?.let {
+                                ExternalPlayer.playVod(watchContext, it.streamUrl, it.numberedTitle, VOD_USER_AGENT)
+                            }
+                        }
+                    }
                     EpisodeRow(
                         label = "S${ep.season}E${ep.episodeNumber}",
                         // Some portals only have numbers for them.
                         title = ep.title.ifBlank { stringResource(R.string.vod_episode, ep.episodeNumber) },
                         position = position,
-                        onPlay = { onPlayEpisode(key, ep.streamUrl, ep.numberedTitle) },
+                        onPlay = {
+                            watchScope.launch {
+                                viewModel.episodeById(ep.id)?.let { onPlayEpisode(key, it.streamUrl, it.numberedTitle) }
+                            }
+                        },
                         onLongPress = playElsewhere,
                         onToggleWatched = { watchScope.launch { watchGraph.toggleWatched(key, watchProfile, position) } },
                     ) {
                         // In sight, not only on a long press, which nobody found (#132).
                         EpisodeIconButton(Icons.AutoMirrored.Filled.OpenInNew, stringResource(R.string.guide_open_external), onClick = playElsewhere)
-                        EpisodeDownloadButton(downloads[key]?.status) { viewModel.downloadEpisode(ep, s) }
+                        EpisodeDownloadButton(downloads[key]) { viewModel.downloadEpisode(ep, s) }
                     }
                 }
             }

@@ -204,14 +204,16 @@ fun GuideGrid(
     // drift (dayOffset unchanged) leaves the user's scroll position untouched.
     androidx.compose.runtime.LaunchedEffect(dayOffset) { scroll.scrollTo(0) }
     androidx.compose.runtime.LaunchedEffect(focusRequestId, focusRequestKey) {
-        val index = rows.indexOfFirst { it.key == focusRequestKey }
+        val index = rows.guideIndexOf(focusRequestKey)
         if (focusRequestId > 0 && index >= 0) {
             listState.scrollToItem(index)
             requestGuideRowFocus(returnFocus) { focusedRowKey == focusRequestKey }
         }
     }
     entryFocus?.let { ConnectGuideEntry(it, listState, selectedKey) }
-    val countsPlaces = remember(rows) { ZapPolicy.countsPlaces(rows) { it.primary.number } }
+    val countsPlaces = remember(rows) {
+        if (rows is GuideChannelRows) rows.countsPlaces() else ZapPolicy.countsPlaces(rows) { it.primary.number }
+    }
     val goTo = if (goesRound) wayRound(entryFocus, listState, dpadScope) { focusedRowKey } else null
 
     Column(modifier.fillMaxSize()) {
@@ -248,10 +250,10 @@ fun GuideGrid(
                     // UP doesn't lead to the pane's buttons then, so RIGHT does, where there are no
                     // programmes on that side.
                     rightExit = if (goTo != null && row.programmes.isEmpty()) upExit else null,
-                    onSelect = { onSelectRow(row) },
-                    onTap = { onTapRow(row) },
-                    onOpenOptions = { onOpenRowOptions(row) },
-                    onMenuKey = { onMenuKeyRow(row) },
+                    onSelect = { if (!row.loading) onSelectRow(row) },
+                    onTap = { if (!row.loading) onTapRow(row) },
+                    onOpenOptions = { if (!row.loading) onOpenRowOptions(row) },
+                    onMenuKey = { if (!row.loading) onMenuKeyRow(row) },
                     onOptionsRelease = onRowOptionsRelease,
                     onFocus = {
                         focusedRowKey = row.key
@@ -320,14 +322,16 @@ fun ChannelList(
     val dpadScope = rememberCoroutineScope()
     val focusManager = LocalFocusManager.current
     androidx.compose.runtime.LaunchedEffect(focusRequestId, focusRequestKey) {
-        val index = rows.indexOfFirst { it.key == focusRequestKey }
+        val index = rows.guideIndexOf(focusRequestKey)
         if (focusRequestId > 0 && index >= 0) {
             listState.scrollToItem(index)
             requestGuideRowFocus(returnFocus) { focusedRowKey == focusRequestKey }
         }
     }
     entryFocus?.let { ConnectGuideEntry(it, listState, selectedKey) }
-    val countsPlaces = remember(rows) { ZapPolicy.countsPlaces(rows) { it.primary.number } }
+    val countsPlaces = remember(rows) {
+        if (rows is GuideChannelRows) rows.countsPlaces() else ZapPolicy.countsPlaces(rows) { it.primary.number }
+    }
     val goTo = if (goesRound) wayRound(entryFocus, listState, dpadScope) { focusedRowKey } else null
     LazyColumn(
         modifier = modifier.fillMaxSize().boundedDpadSteps(listState, dpad, dpadScope, focusManager, pageKeys = true),
@@ -354,17 +358,17 @@ fun ChannelList(
                 onGoRound = roundFrom(index, rows.lastIndex, goTo),
                 rightExit = if (goTo != null) upExit else null,
                 isOpen = row.key == openKey,
-                onSelect = { onSelectRow(row) },
-                onTap = { onTapRow(row) },
-                onOpenOptions = { onOpenRowOptions(row) },
-                onMenuKey = { onMenuKeyRow(row) },
+                onSelect = { if (!row.loading) onSelectRow(row) },
+                onTap = { if (!row.loading) onTapRow(row) },
+                onOpenOptions = { if (!row.loading) onOpenRowOptions(row) },
+                onMenuKey = { if (!row.loading) onMenuKeyRow(row) },
                 onOptionsRelease = onRowOptionsRelease,
                 onFocus = {
                     focusedRowKey = row.key
                     onFocusRow(row)
                 },
                 onExitLeft = onExitLeftFromChannel,
-                onLongPress = onLongPressRow?.let { { it(row) } },
+                onLongPress = onLongPressRow?.let { { if (!row.loading) it(row) } },
                 modifier = Modifier.ownedDpadItem(dpad, index),
             )
         }

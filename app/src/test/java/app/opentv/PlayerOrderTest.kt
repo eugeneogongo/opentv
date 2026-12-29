@@ -11,6 +11,7 @@ import androidx.test.core.app.ApplicationProvider
 import app.opentv.core.AppSettings
 import app.opentv.data.db.OpenTvDatabase
 import app.opentv.data.model.Channel
+import app.opentv.player.PlaybackQueue
 import app.opentv.testing.TestCatalog
 import com.google.common.truth.Truth.assertThat
 import org.junit.After
@@ -56,6 +57,23 @@ class PlayerOrderTest {
     }
 
     @Test
+    fun `playback queue items are built only on access and not during id lookup`() {
+        var built = 0
+        val queue = PlaybackQueue.lazyItems((1L..300L).toList(), { it }) {
+            built++
+            PlaybackQueue.Item(it, "Channel $it", null)
+        }
+        assertThat(built).isEqualTo(0)
+        assertThat(PlaybackQueue.indexOf(queue, 299)).isEqualTo(298)
+        assertThat(PlaybackQueue.indexOfAny(queue, setOf(10, 20))).isEqualTo(9)
+        assertThat(built).isEqualTo(0)
+        assertThat(PlaybackQueue.itemOf(queue, 299)?.name).isEqualTo("Channel 299")
+        assertThat(built).isEqualTo(1)
+        assertThat(PlaybackQueue.itemOf(queue, 999)).isNull()
+        assertThat(built).isEqualTo(1)
+    }
+
+    @Test
     fun `each channel comes once, where the list has it and in its best quality`() {
         assertThat(order(onScreen = quay)).containsExactly(quay, familyInHd, films).inOrder()
     }
@@ -78,6 +96,18 @@ class PlayerOrderTest {
     fun `in the provider's own list every entry is a stop`() {
         settings.setPlaylistMode(AppSettings.PlaylistMode.ORIGINAL)
         assertThat(order(onScreen = family)).isEqualTo(list)
+    }
+
+    @Test
+    fun `bounded picker navigation reads no playback records`() = kotlinx.coroutines.runBlocking<Unit> {
+        for (id in 1L..2L) db.sources().insert(app.opentv.data.model.Source(
+            id = id, name = "Provider $id", kind = app.opentv.data.model.SourceKind.M3U, url = "http://example.invalid",
+        ))
+        db.channels().upsertAll(list)
+        val navigation = catalog.repository.listedNavigationChannels(limit = 2)
+        assertThat(navigation).hasSize(2)
+        assertThat(navigation.all { it.streamUrl.isEmpty() }).isTrue()
+        assertThat(db.channels().byId(navigation.first().id)?.streamUrl).isNotEmpty()
     }
 
     private fun order(onScreen: Channel) = catalog.repository.onceEach(list, onScreen)

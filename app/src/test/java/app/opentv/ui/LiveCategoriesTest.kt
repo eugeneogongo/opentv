@@ -44,11 +44,12 @@ class LiveCategoriesTest {
     @get:Rule
     val screen = ComposeScreen()
 
-    private val graph = ServiceLocator.get(ApplicationProvider.getApplicationContext())
+    private val graph get() = ServiceLocator.get(ApplicationProvider.getApplicationContext())
     private lateinit var live: ChannelsViewModel
 
     @Before
     fun setUp() = runBlocking<Unit> {
+        ServiceLocator.resetForTests()
         // Another test may have removed a PIN, which opens what is hidden for the session.
         graph.settings.setHiddenUnlocked(false)
         for (id in listOf(1L, 2L)) {
@@ -121,6 +122,45 @@ class LiveCategoriesTest {
                 val updates = withTimeout(5_000) { live.withGuide(listOf(row)).take(2).toList() }
                 assertThat(updates.first().single()).isSameInstanceAs(row)
                 assertThat(updates.last().single().now?.title).isEqualTo("Headlines")
+            } finally {
+                programmes.deleteForFeed(7)
+            }
+        }
+    }
+
+    @Test
+    fun `a category loads programmes lazily and keeps the highlighted channel on scrolling`() {
+        screen.show { live = viewModel() }
+        val bare = (0 until 300).map { index ->
+            val station = channel(1, "2", "Station $index").copy(id = index + 1L, epgChannelId = "lazy-$index")
+            ChannelsViewModel.Row(station, listOf(station), null, null, emptyList())
+        }
+        val now = System.currentTimeMillis()
+        runBlocking {
+            val programmes = graph.database.programmes()
+            programmes.upsertAll(bare.map { row ->
+                Programme(
+                    feedId = 7, epgChannelId = row.primary.epgChannelId!!,
+                    startUtcMillis = now - 60_000, endUtcMillis = now + 3_600_000,
+                    title = row.primary.name,
+                )
+            })
+            try {
+                withTimeout(5_000) {
+                    val initial = live.withGuide(bare).first { it.first().now != null }
+                    assertThat(initial).hasSize(300)
+                    assertThat(initial.first().now?.title).isEqualTo("Station 0")
+                    assertThat(initial[150].programmes).isEmpty()
+                    assertThat(initial.last().programmes).isEmpty()
+
+                    live.setGuideViewport(250, 257)
+                    live.setGuidePinnedRow(bare.first().key)
+                    val scrolled = live.withGuide(bare).first { it.last().now != null }
+                    assertThat(scrolled.first().now?.title).isEqualTo("Station 0")
+                    assertThat(scrolled[250].now?.title).isEqualTo("Station 250")
+                    assertThat(scrolled.last().now?.title).isEqualTo("Station 299")
+                    assertThat(scrolled[150].programmes).isEmpty()
+                }
             } finally {
                 programmes.deleteForFeed(7)
             }

@@ -237,8 +237,8 @@ fun MainScreen(
     // Radio has a tab only when there are stations to put on it. Until they have been read once, an
     // open Radio tab stays: "not known yet" is not "none".
     val graph = remember { ServiceLocator.get(context) }
-    val stations by graph.radioStations.list.collectAsState()
-    val hasRadio = stations?.let { !it.isEmpty } ?: (tab == Tab.RADIO)
+    val radioOffered by graph.radioStations.offered.collectAsState()
+    val hasRadio = radioOffered ?: (tab == Tab.RADIO)
     val visibleTabs = remember(liveEnabled, hasLiveTv, moviesEnabled, seriesEnabled, hasRadio) {
         visibleTabs(live = liveEnabled && hasLiveTv, movies = moviesEnabled, series = seriesEnabled, radio = hasRadio)
     }

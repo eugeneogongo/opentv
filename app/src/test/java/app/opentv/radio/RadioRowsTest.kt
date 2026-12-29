@@ -10,6 +10,7 @@ import app.opentv.data.model.Programme
 import app.opentv.player.PlaybackQueue
 import app.opentv.ui.radio.airingOn
 import app.opentv.ui.radio.radioRows
+import app.opentv.ui.radio.radioAiringStations
 import app.opentv.ui.radio.zapTarget
 import com.google.common.truth.Truth.assertThat
 import org.junit.Test
@@ -31,6 +32,15 @@ class RadioRowsTest {
     private fun programme(guideId: String, title: String, from: Long) = Programme(
         feedId = 1, epgChannelId = guideId, startUtcMillis = from, endUtcMillis = from + 100, title = title,
     )
+
+    @Test
+    fun `programmes are requested only for visible station rows and a small margin`() {
+        val stations = (1L..300L).map { station(it) }
+        val rows = radioRows(RadioList(listOf(section("local", RadioSection.Kind.CATEGORY, *stations.toTypedArray()))), 3)
+        assertThat(radioAiringStations(rows, 0, 1).map { it.id }).containsExactlyElementsIn(1L..12L).inOrder()
+        assertThat(radioAiringStations(rows, 90, 91).map { it.id }).containsExactlyElementsIn(265L..282L).inOrder()
+        assertThat(radioAiringStations(emptyList(), 0, 0)).isEmpty()
+    }
 
     @Test
     fun `as many stations in a row as fit, each section starting a new one`() {

@@ -69,14 +69,34 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.flowOn
+import app.opentv.data.repo.coalescedReads
+import app.opentv.ui.paging.DownloadRows
+import app.opentv.ui.paging.ListDemand
+import app.opentv.ui.paging.pagedRows
 import kotlinx.coroutines.launch
 
 class LibraryViewModel(app: Application) : AndroidViewModel(app) {
     private val graph = ServiceLocator.get(app)
 
-    val downloads: StateFlow<List<Download>> =
-        graph.downloadRepository.observeAll()
+    private val demand = MutableStateFlow<Set<Long>>(emptySet())
+    fun setDemand(ids: Set<Long>) { demand.value = ids }
+
+    val downloads: StateFlow<List<Download>> = run {
+        val dao = graph.database.downloads()
+        val changes = graph.database.invalidationTracker.createFlow("downloads")
+        pagedRows(
+            index = changes.coalescedReads(1_000) { dao.browseIndex() },
+            changes = changes, viewport = flowOf(-1 to -1), id = { it.id }, recordId = { it.id },
+            matches = { item, download -> item.mediaKey == download.mediaKey && item.title == download.title &&
+                item.status == download.status && item.sourceId == download.sourceId },
+            read = { dao.browsePage(it) }, rows = ::DownloadRows,
+            requested = demand, alwaysLoaded = { it.status == DownloadStatus.DOWNLOADING },
+        ).flowOn(kotlinx.coroutines.Dispatchers.Default)
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+    }
 
     /** The media keys of what the viewer has watched. */
     @OptIn(ExperimentalCoroutinesApi::class)
@@ -88,21 +108,32 @@ class LibraryViewModel(app: Application) : AndroidViewModel(app) {
 
     fun delete(download: Download) {
         viewModelScope.launch {
-            RecordingStorage.delete(getApplication(), graph.settings, download.filePath)
-            graph.downloadRepository.delete(download.id)
+            val actual = graph.database.downloads().byId(download.id) ?: return@launch
+            RecordingStorage.delete(getApplication(), graph.settings, actual.filePath)
+            graph.downloadRepository.delete(actual.id)
         }
     }
 
     /** Re-queue a failed download (clears the old row + partial file, starts fresh). */
     fun retry(download: Download) {
         viewModelScope.launch {
+            val actual = graph.database.downloads().byId(download.id) ?: return@launch
             Downloads.start(
-                getApplication(), download.mediaKey, download.title, download.posterUrl,
-                download.streamUrl, download.sourceId, null,
-                year = download.year, genre = download.genre, plot = download.plot,
-                seriesTitle = download.seriesTitle, season = download.season,
-                episodeNumber = download.episodeNumber,
+                getApplication(), actual.mediaKey, actual.title, actual.posterUrl,
+                actual.streamUrl, actual.sourceId, null,
+                year = actual.year, genre = actual.genre, plot = actual.plot,
+                seriesTitle = actual.seriesTitle, season = actual.season,
+                episodeNumber = actual.episodeNumber,
             )
+        }
+    }
+
+    fun play(download: Download, onPlay: (String, String, String) -> Unit) {
+        viewModelScope.launch {
+            val actual = graph.database.downloads().byId(download.id) ?: return@launch
+            if (actual.status == DownloadStatus.COMPLETED) {
+                onPlay(actual.mediaKey, Downloads.playbackUrl(actual.filePath), actual.title)
+            }
         }
     }
 }
@@ -127,8 +158,11 @@ fun LibraryScreen(
     val recordingEnabled by remember { AppSettings.get(context) }.recordingEnabled.collectAsState()
     val shown = if (section == Section.RECORDINGS && !recordingEnabled) Section.FILMS else section
 
-    val films = downloads.filter { it.mediaKey.startsWith("movie:") }
-    val episodes = downloads.filter { it.mediaKey.startsWith("ep:") }
+    val indexed = downloads as? DownloadRows
+    val films = if (indexed != null) indexed.select { it.mediaKey.startsWith("movie:") }
+        else downloads.filter { it.mediaKey.startsWith("movie:") }
+    val episodes = if (indexed != null) indexed.select { it.mediaKey.startsWith("ep:") }
+        else downloads.filter { it.mediaKey.startsWith("ep:") }
 
     Column(Modifier.fillMaxSize().padding(horizontal = 28.dp, vertical = 20.dp)) {
         Text(stringResource(R.string.nav_library), style = MaterialTheme.typography.headlineMedium)
@@ -175,16 +209,25 @@ private fun FilmsSection(
     }
     val watched by viewModel.watched.collectAsState()
     // Group by the first genre token — "Comedy, Drama" files under Comedy — with "Other" last.
-    val byGenre = films.groupBy { genreOf(it) }
-        .toSortedMap(compareBy({ it == "Other" }, { it }))
-    LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    val navigation = (films as? DownloadRows)?.index
+    val byGenre = remember(navigation ?: films) {
+        films.indices.groupBy { i -> genreOf(if (navigation != null) navigation[i].genre else films[i].genre) }
+            .toSortedMap(compareBy({ it == "Other" }, { it }))
+    }
+    val state = androidx.compose.foundation.lazy.rememberLazyListState()
+    val orderedIds = remember(byGenre, navigation ?: films) {
+        byGenre.values.flatten().map { navigation?.get(it)?.id ?: films[it].id }
+    }
+    ListDemand(state, orderedIds, viewModel::setDemand)
+    LazyColumn(state = state, verticalArrangement = Arrangement.spacedBy(8.dp)) {
         byGenre.forEach { (genre, rows) ->
             item(key = "g-$genre") { SectionHeader(genre) }
-            items(rows, key = { it.id }) { d ->
+            items(rows.size, key = { navigation?.get(rows[it])?.id ?: films[rows[it]].id }) { position ->
+                val d = films[rows[position]]
                 DownloadRow(
                     download = d,
                     watched = d.mediaKey in watched,
-                    onPlay = { onPlay(d.mediaKey, Downloads.playbackUrl(d.filePath), d.title) },
+                    onPlay = { viewModel.play(d, onPlay) },
                     onRetry = { viewModel.retry(d) },
                     onDelete = { viewModel.delete(d) },
                 )
@@ -204,17 +247,32 @@ private fun ShowsSection(
         return
     }
     val watched by viewModel.watched.collectAsState()
-    val byShow = episodes.groupBy { it.seriesTitle?.takeIf { s -> s.isNotBlank() } ?: it.title }
-        .toSortedMap()
-    LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        byShow.forEach { (show, eps) ->
+    val navigation = (episodes as? DownloadRows)?.index
+    val byShow = remember(navigation ?: episodes) {
+        episodes.indices.groupBy { i ->
+            val name = if (navigation != null) navigation[i].seriesTitle else episodes[i].seriesTitle
+            name?.takeIf { it.isNotBlank() } ?: (navigation?.get(i)?.title ?: episodes[i].title)
+        }.toSortedMap().mapValues { (_, indices) ->
+            indices.sortedWith(compareBy(
+                { if (navigation != null) navigation[it].season ?: 0 else episodes[it].season ?: 0 },
+                { if (navigation != null) navigation[it].episodeNumber ?: 0 else episodes[it].episodeNumber ?: 0 },
+            ))
+        }
+    }
+    val state = androidx.compose.foundation.lazy.rememberLazyListState()
+    val orderedIds = remember(byShow, navigation ?: episodes) {
+        byShow.values.flatten().map { navigation?.get(it)?.id ?: episodes[it].id }
+    }
+    ListDemand(state, orderedIds, viewModel::setDemand)
+    LazyColumn(state = state, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        byShow.forEach { (show, indices) ->
             item(key = "s-$show") { SectionHeader(show) }
-            val ordered = eps.sortedWith(compareBy({ it.season ?: 0 }, { it.episodeNumber ?: 0 }))
-            items(ordered, key = { it.id }) { d ->
+            items(indices.size, key = { navigation?.get(indices[it])?.id ?: episodes[indices[it]].id }) { position ->
+                val d = episodes[indices[position]]
                 DownloadRow(
                     download = d,
                     watched = d.mediaKey in watched,
-                    onPlay = { onPlay(d.mediaKey, Downloads.playbackUrl(d.filePath), d.title) },
+                    onPlay = { viewModel.play(d, onPlay) },
                     onRetry = { viewModel.retry(d) },
                     onDelete = { viewModel.delete(d) },
                 )
@@ -338,8 +396,8 @@ private fun ActionButton(icon: ImageVector, label: String, onClick: () -> Unit) 
     }
 }
 
-private fun genreOf(d: Download): String =
-    d.genre?.split(",")?.firstOrNull()?.trim()?.takeIf { it.isNotBlank() } ?: "Other"
+private fun genreOf(genre: String?): String =
+    genre?.substringBefore(",")?.trim()?.takeIf { it.isNotBlank() } ?: "Other"
 
 @Composable
 private fun statusLine(d: Download): String {

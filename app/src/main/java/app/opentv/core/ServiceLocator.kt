@@ -191,7 +191,10 @@ object ServiceLocator {
 
         /** The stations the viewer may see. */
         val radioStations: app.opentv.radio.RadioStations by lazy {
-            app.opentv.radio.RadioStations(catalogRepository, settings, scope)
+            app.opentv.radio.RadioStations(
+                catalogRepository, settings, scope,
+                database.invalidationTracker.createFlow("channels", "sources"),
+            )
         }
 
         /** The sport in the guide. */
@@ -340,6 +343,7 @@ object ServiceLocator {
                     mediaServers.ask(source) { programmes(it, feedId, from, to) }
                 },
                 tunerGuide = { hdHomeRun.guideAddress(it) },
+                programmeChanges = database.invalidationTracker.createFlow("programmes", "epg_feeds"),
             )
         }
 

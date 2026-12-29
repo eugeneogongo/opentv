@@ -176,6 +176,25 @@ class RadioStationsTest {
     private suspend fun observed() = RadioStations.observe(catalog, settings).first()
 
     @Test
+    fun `radio tab availability does not start building the station list`() = runBlocking<Unit> {
+        db.sources().insert(Source(id = 1, name = "Test", kind = SourceKind.M3U, url = "http://example.test"))
+        db.categories().upsertAll(categories)
+        db.channels().upsertAll(listOf(harbour))
+        val job = kotlinx.coroutines.SupervisorJob()
+        val stations = RadioStations(catalog, settings,
+            kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Default + job))
+        try {
+            assertThat(stations.offered.first { it != null }).isTrue()
+            assertThat(stations.list.value).isNull()
+            settings.setCategoriesOff(listOf(AppSettings.categoryKey(harbour.sourceId, harbour.categoryId)), off = true)
+            assertThat(stations.offered.first { it == false }).isFalse()
+            assertThat(stations.list.value).isNull()
+        } finally {
+            job.cancel()
+        }
+    }
+
+    @Test
     fun `television, hidden stations and switched-off providers stay out`() = runBlocking<Unit> {
         for (id in 1L..2L) {
             db.sources().insert(Source(id = id, name = "Test $id", kind = SourceKind.M3U, url = "http://example.test/$id"))
@@ -185,6 +204,9 @@ class RadioStationsTest {
             listOf(harbour, jazz.copy(hidden = true), shoreline, station(7, "Harbour News", "m").copy(radio = false)),
         )
         assertThat(observed().ids()).containsExactly(1L, 3L)
+        val listed = observed().stationOf(1)!!.channel
+        assertThat(listed.streamUrl).isEmpty()
+        assertThat(db.channels().byId(listed.id)!!.streamUrl).isEqualTo(harbour.streamUrl)
 
         settings.setCategoriesOff(listOf(AppSettings.categoryKey(1, "t")), off = true)
         assertThat(observed().ids()).containsExactly(1L)
